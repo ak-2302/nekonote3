@@ -1,11 +1,11 @@
 {
   "expo": {
-    "name": "nekonote3-expo.csCCf7",
-    "slug": "nekonote3-expo.csCCf7",
+    "name": "nekonote3",
+    "slug": "nekonote3",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "nekonote3expocsccf7",
+    "scheme": "nekonote3",
     "userInterfaceStyle": "automatic",
     "ios": {
       "icon": "./assets/expo.icon"
