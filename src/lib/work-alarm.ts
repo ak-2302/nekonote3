@@ -1,0 +1,197 @@
+/**
+ * 作業アラームの通知の予約・取り消しと、状態の更新。
+ *
+ * 仕組み：1回のアラームにつき、ローカル通知を CHAIN_INTERVAL_SEC 秒おきに CHAIN_COUNT 件まとめて予約する。
+ * 通知を消してもアプリを閉じても、残りの通知が鳴り続ける。アプリで振って止めると、残りを取り消す。
+ */
+import * as Notifications from 'expo-notifications';
+import { Platform } from 'react-native';
+
+import {
+  CHAIN_COUNT,
+  CHAIN_INTERVAL_SEC,
+  MAX_UPCOMING_RINGS,
+  MISSED_AFTER_MIN,
+  SHAKE_TARGET,
+  WORK_ALARM_CHANNEL_ID,
+} from '@/constants/work-alarm';
+
+import { computeRingTimes } from './work-alarm-schedule';
+import type { ScheduledRing, TrialResult, WorkAlarmState, WorkTask } from './work-alarm-storage';
+
+/** 通知の data に入れる目印。タップされた通知が作業アラームかどうかの判定に使う。 */
+export const WORK_ALARM_DATA_KEY = 'workAlarm';
+
+export function isWorkAlarmNotification(notification: Notifications.Notification): boolean {
+  return notification.request.content.data?.[WORK_ALARM_DATA_KEY] === true;
+}
+
+/**
+ * 通知チャンネルと権限を準備する。
+ * Androidの正確なアラームの権限が使えない環境（Expo Goなど）では exact: false を返し、通常の通知で予約する。
+ */
+export async function ensureNotificationReady(): Promise<{ exact: boolean }> {
+  if (Platform.OS === 'android') {
+    await Notifications.setNotificationChannelAsync(WORK_ALARM_CHANNEL_ID, {
+      name: '作業アラーム',
+      // eslint-disable-next-line import/namespace -- 型定義では export されている（tscは通る）。メンバーの index.tsx と同じ書き方
+      importance: Notifications.AndroidImportance.MAX,
+      sound: 'default',
+      vibrationPattern: [0, 800, 400, 800],
+      enableVibrate: true,
+    });
+  }
+
+  const current = await Notifications.getPermissionsAsync();
+  if (!current.granted) {
+    const requested = await Notifications.requestPermissionsAsync({
+      ios: { allowAlert: true, allowSound: true },
+    });
+    if (!requested.granted) {
+      throw new Error('通知を許可してください。端末の設定から通知を有効にできます。');
+    }
+  }
+
+  if (Platform.OS !== 'android') return { exact: true };
+  try {
+    let exact = await Notifications.getExactAlarmPermissionsAsync();
+    if (!exact.granted && exact.canAskAgain) {
+      exact = await Notifications.requestExactAlarmPermissionsAsync();
+    }
+    return { exact: exact.granted };
+  } catch {
+    return { exact: false };
+  }
+}
+
+async function scheduleRing(ringAt: number, task: WorkTask, exact: boolean, isTest = false): Promise<ScheduledRing> {
+  const what = task.title ? `「${task.title}」の時間です。` : '作業の時間です。';
+  const notificationIds: string[] = [];
+  for (let i = 0; i < CHAIN_COUNT; i++) {
+    const id = await Notifications.scheduleNotificationAsync({
+      content: {
+        title: i === 0 ? '作業アラーム' : '作業アラーム（止めるまで鳴ります）',
+        body: `${what}アプリを開いて、スマホを${SHAKE_TARGET}回振ると止まります。`,
+        sound: 'default',
+        priority: Notifications.AndroidNotificationPriority.MAX,
+        vibrate: [0, 800, 400, 800],
+        data: { [WORK_ALARM_DATA_KEY]: true, ringAt },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes.DATE,
+        date: ringAt + i * CHAIN_INTERVAL_SEC * 1000,
+        channelId: WORK_ALARM_CHANNEL_ID,
+        ...(exact ? { delivery: 'alarmClock' as const } : {}),
+      },
+    });
+    notificationIds.push(id);
+  }
+  return { ringAt, notificationIds, isTest };
+}
+
+async function cancelRing(ring: ScheduledRing): Promise<void> {
+  for (const id of ring.notificationIds) {
+    try {
+      await Notifications.cancelScheduledNotificationAsync(id);
+      await Notifications.dismissNotificationAsync(id);
+    } catch {
+      // すでに配信・削除済みの通知は無視する
+    }
+  }
+}
+
+function isMissed(ring: ScheduledRing, now: number): boolean {
+  return now - ring.ringAt >= MISSED_AFTER_MIN * 60_000;
+}
+
+/** 鳴り始めていて、まだ止めていないアラーム（いちばん古いもの）。 */
+export function findDueRing(state: WorkAlarmState, now = Date.now()): ScheduledRing | null {
+  const due = state.rings
+    .filter((ring) => ring.ringAt <= now && !isMissed(ring, now))
+    .sort((a, b) => a.ringAt - b.ringAt);
+  return due[0] ?? null;
+}
+
+/** これから鳴るアラーム（いちばん近いもの）。 */
+export function findNextRing(state: WorkAlarmState, now = Date.now()): ScheduledRing | null {
+  const upcoming = state.rings.filter((ring) => ring.ringAt > now).sort((a, b) => a.ringAt - b.ringAt);
+  return upcoming[0] ?? null;
+}
+
+/**
+ * アプリを開いたときなどに呼ぶ。
+ * ・止めないまま MISSED_AFTER_MIN 分が過ぎたアラームを「止めなかった」として記録する
+ * ・時間帯が有効なら、先の分を MAX_UPCOMING_RINGS 回まで予約し足す
+ */
+export async function refreshSchedule(state: WorkAlarmState, exact?: boolean): Promise<WorkAlarmState> {
+  const now = Date.now();
+  const missed = state.rings.filter((ring) => isMissed(ring, now));
+  for (const ring of missed) await cancelRing(ring);
+
+  let rings = state.rings.filter((ring) => !isMissed(ring, now));
+  const logs = [
+    ...state.logs,
+    ...missed.map((ring) => ({
+      ringAt: ring.ringAt,
+      stoppedAt: null,
+      result: 'missed' as const,
+      shakeTarget: SHAKE_TARGET,
+      isTest: ring.isTest,
+    })),
+  ];
+
+  if (state.enabled) {
+    const upcoming = rings.filter((ring) => !ring.isTest && ring.ringAt > now);
+    const lack = MAX_UPCOMING_RINGS - upcoming.length;
+    if (lack > 0) {
+      const scheduledTimes = new Set(rings.map((ring) => ring.ringAt));
+      const times = computeRingTimes(new Date(now), state.window, MAX_UPCOMING_RINGS)
+        .filter((t) => !scheduledTimes.has(t))
+        .slice(0, lack);
+      if (times.length > 0) {
+        const useExact = exact ?? (await ensureNotificationReady()).exact;
+        for (const t of times) rings = [...rings, await scheduleRing(t, state.task, useExact)];
+      }
+    }
+  }
+
+  return { ...state, rings, logs };
+}
+
+/** 時間帯の設定を変えたとき・止めたときに呼ぶ。これから鳴る分（テストを除く）を取り消す。 */
+export async function cancelUpcoming(state: WorkAlarmState): Promise<WorkAlarmState> {
+  const now = Date.now();
+  const upcoming = state.rings.filter((ring) => !ring.isTest && ring.ringAt > now);
+  for (const ring of upcoming) await cancelRing(ring);
+  return { ...state, rings: state.rings.filter((ring) => !upcoming.includes(ring)) };
+}
+
+/** テスト用：10秒後に1回だけ鳴らす。 */
+export async function scheduleTestRing(state: WorkAlarmState, afterSec = 10): Promise<WorkAlarmState> {
+  const { exact } = await ensureNotificationReady();
+  const ring = await scheduleRing(Date.now() + afterSec * 1000, state.task, exact, true);
+  return { ...state, rings: [...state.rings, ring] };
+}
+
+/** 振って止めたとき：残りの通知を取り消し、「始めた／できなかった」の入力待ちにする。 */
+export async function stopRing(state: WorkAlarmState, ring: ScheduledRing): Promise<WorkAlarmState> {
+  await cancelRing(ring);
+  return {
+    ...state,
+    rings: state.rings.filter((r) => r.ringAt !== ring.ringAt),
+    stopped: { ringAt: ring.ringAt, stoppedAt: Date.now(), isTest: ring.isTest },
+  };
+}
+
+/** 「始めた／できなかった」を記録する。 */
+export function recordResult(state: WorkAlarmState, result: Exclude<TrialResult, 'missed'>): WorkAlarmState {
+  if (!state.stopped) return state;
+  const log = {
+    ringAt: state.stopped.ringAt,
+    stoppedAt: state.stopped.stoppedAt,
+    result,
+    shakeTarget: SHAKE_TARGET,
+    isTest: state.stopped.isTest,
+  };
+  return { ...state, stopped: null, logs: [...state.logs, log] };
+}
