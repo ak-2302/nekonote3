@@ -1,13 +1,29 @@
 /**
  * 作業アラーム（案1：振るまで止まらないアラーム）の設定値。
- * 値を変えるときは、iOSのローカル通知の予約上限（64件）を超えないように注意する。
+ * 振る回数・強さ・音は、アプリの「作業」タブから変えられる（ここにあるのは初期値と上限・下限）。
+ * 通知の件数を変えるときは、iOSのローカル通知の予約上限（64件）を超えないように注意する。
  */
 
-/** 止めるのに必要な振る回数。本番は20〜30回、開発中のテストは10回。 */
-export const SHAKE_TARGET = 10;
+/** 止めるのに必要な振る回数（初期値・最小・最大）。 */
+export const DEFAULT_SHAKE_TARGET = 10;
+export const MIN_SHAKE_TARGET = 10;
+export const MAX_SHAKE_TARGET = 300;
 
-/** 1回の「振り」と数える加速度の大きさ（単位はg。静止しているときは約1g）。 */
-export const SHAKE_THRESHOLD_G = 1.8;
+/**
+ * 1回の「振り」と数える加速度の大きさ（単位はg。静止しているときは約1g）。
+ * 大きくするほど、大きく・速く振らないと数えない。
+ */
+export const DEFAULT_THRESHOLD_G = 1.8;
+export const MIN_THRESHOLD_G = 1.2;
+export const MAX_THRESHOLD_G = 4.0;
+
+/** 振りの強さの目安（設定画面のボタン）。 */
+export const STRENGTH_PRESETS = [
+  { label: '小さめ', g: 1.5 },
+  { label: 'ふつう', g: 1.8 },
+  { label: '大きく', g: 2.3 },
+  { label: 'とても大きく', g: 2.8 },
+] as const;
 
 /** 1回数えた後、次を数えるまでの最短の間隔（同じ振りを二重に数えないため）。 */
 export const SHAKE_COOLDOWN_MS = 250;

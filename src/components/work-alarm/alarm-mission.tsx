@@ -2,11 +2,9 @@ import { setAudioModeAsync, useAudioPlayer, type AudioPlayer } from 'expo-audio'
 import { useEffect } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { SHAKE_TARGET } from '@/constants/work-alarm';
 import { useShakeCount } from '@/hooks/use-shake-count';
-import type { WorkTask } from '@/lib/work-alarm-storage';
-
-const ALARM_SOUND = require('@/assets/sounds/work-alarm.wav');
+import { resolveSound } from '@/lib/alarm-sounds';
+import type { MissionSettings, WorkTask } from '@/lib/work-alarm-storage';
 
 /** ループ再生を始める（React Compilerの都合で、プレイヤーの設定変更はコンポーネントの外で行う）。 */
 function startLooping(player: AudioPlayer) {
@@ -24,18 +22,20 @@ function stopPlaying(player: AudioPlayer) {
 
 type Props = {
   task: WorkTask;
+  settings: MissionSettings;
   onComplete: () => void;
 };
 
 /**
- * アラームが鳴っている画面。音をループ再生し、SHAKE_TARGET 回振ったら onComplete を呼ぶ。
+ * アラームが鳴っている画面。音をループ再生し、設定した回数だけ振ったら onComplete を呼ぶ。
  * 数え直すときは key を変えて作り直す。
  */
-export function AlarmMission({ task, onComplete }: Props) {
-  const player = useAudioPlayer(ALARM_SOUND);
-  const { count, available } = useShakeCount(true);
-  const shown = Math.min(count, SHAKE_TARGET);
-  const done = count >= SHAKE_TARGET;
+export function AlarmMission({ task, settings, onComplete }: Props) {
+  const player = useAudioPlayer(resolveSound(settings));
+  const target = settings.shakeTarget;
+  const { count, available } = useShakeCount(true, settings.thresholdG);
+  const shown = Math.min(count, target);
+  const done = count >= target;
 
   useEffect(() => {
     void setAudioModeAsync({ playsInSilentMode: true, interruptionMode: 'doNotMix' });
@@ -53,14 +53,14 @@ export function AlarmMission({ task, onComplete }: Props) {
     <View style={styles.container}>
       <Text style={styles.eyebrow}>WORK ALARM</Text>
       <Text style={styles.title}>{task.title ? `「${task.title}」の時間です` : '作業の時間です'}</Text>
-      <Text style={styles.description}>スマホを{SHAKE_TARGET}回振ると止まります。</Text>
+      <Text style={styles.description}>スマホを{target}回振ると止まります。</Text>
 
       <Text style={styles.count}>
         {shown}
-        <Text style={styles.countTotal}> / {SHAKE_TARGET}</Text>
+        <Text style={styles.countTotal}> / {target}</Text>
       </Text>
       <View style={styles.progressTrack}>
-        <View style={[styles.progressBar, { width: `${(shown / SHAKE_TARGET) * 100}%` }]} />
+        <View style={[styles.progressBar, { width: `${(shown / target) * 100}%` }]} />
       </View>
 
       {available === false ? (

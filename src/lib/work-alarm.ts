@@ -12,12 +12,18 @@ import {
   CHAIN_INTERVAL_SEC,
   MAX_UPCOMING_RINGS,
   MISSED_AFTER_MIN,
-  SHAKE_TARGET,
   WORK_ALARM_CHANNEL_ID,
 } from '@/constants/work-alarm';
 
 import { computeRingTimes } from './work-alarm-schedule';
-import type { ScheduledRing, TrialResult, WorkAlarmState, WorkTask } from './work-alarm-storage';
+import type {
+  MissionSettings,
+  ScheduledRing,
+  TrialLog,
+  TrialResult,
+  WorkAlarmState,
+  WorkTask,
+} from './work-alarm-storage';
 
 /** 通知の data に入れる目印。タップされた通知が作業アラームかどうかの判定に使う。 */
 export const WORK_ALARM_DATA_KEY = 'workAlarm';
@@ -64,14 +70,20 @@ export async function ensureNotificationReady(): Promise<{ exact: boolean }> {
   }
 }
 
-async function scheduleRing(ringAt: number, task: WorkTask, exact: boolean, isTest = false): Promise<ScheduledRing> {
+async function scheduleRing(
+  ringAt: number,
+  task: WorkTask,
+  settings: MissionSettings,
+  exact: boolean,
+  isTest = false,
+): Promise<ScheduledRing> {
   const what = task.title ? `「${task.title}」の時間です。` : '作業の時間です。';
   const notificationIds: string[] = [];
   for (let i = 0; i < CHAIN_COUNT; i++) {
     const id = await Notifications.scheduleNotificationAsync({
       content: {
         title: i === 0 ? '作業アラーム' : '作業アラーム（止めるまで鳴ります）',
-        body: `${what}アプリを開いて、スマホを${SHAKE_TARGET}回振ると止まります。`,
+        body: `${what}アプリを開いて、スマホを${settings.shakeTarget}回振ると止まります。`,
         sound: 'default',
         priority: Notifications.AndroidNotificationPriority.MAX,
         vibrate: [0, 800, 400, 800],
@@ -98,6 +110,25 @@ async function cancelRing(ring: ScheduledRing): Promise<void> {
       // すでに配信・削除済みの通知は無視する
     }
   }
+}
+
+/** 記録1件。検証のため、そのときの振る回数・強さ・音も残す。 */
+function makeLog(
+  settings: MissionSettings,
+  ringAt: number,
+  stoppedAt: number | null,
+  result: TrialResult,
+  isTest?: boolean,
+): TrialLog {
+  return {
+    ringAt,
+    stoppedAt,
+    result,
+    shakeTarget: settings.shakeTarget,
+    thresholdG: settings.thresholdG,
+    soundId: settings.soundId,
+    isTest,
+  };
 }
 
 function isMissed(ring: ScheduledRing, now: number): boolean {
@@ -131,13 +162,7 @@ export async function refreshSchedule(state: WorkAlarmState, exact?: boolean): P
   let rings = state.rings.filter((ring) => !isMissed(ring, now));
   const logs = [
     ...state.logs,
-    ...missed.map((ring) => ({
-      ringAt: ring.ringAt,
-      stoppedAt: null,
-      result: 'missed' as const,
-      shakeTarget: SHAKE_TARGET,
-      isTest: ring.isTest,
-    })),
+    ...missed.map((ring) => makeLog(state.settings, ring.ringAt, null, 'missed', ring.isTest)),
   ];
 
   if (state.enabled) {
@@ -150,7 +175,7 @@ export async function refreshSchedule(state: WorkAlarmState, exact?: boolean): P
         .slice(0, lack);
       if (times.length > 0) {
         const useExact = exact ?? (await ensureNotificationReady()).exact;
-        for (const t of times) rings = [...rings, await scheduleRing(t, state.task, useExact)];
+        for (const t of times) rings = [...rings, await scheduleRing(t, state.task, state.settings, useExact)];
       }
     }
   }
@@ -158,7 +183,7 @@ export async function refreshSchedule(state: WorkAlarmState, exact?: boolean): P
   return { ...state, rings, logs };
 }
 
-/** 時間帯の設定を変えたとき・止めたときに呼ぶ。これから鳴る分（テストを除く）を取り消す。 */
+/** 時間帯や止め方の設定を変えたとき・止めたときに呼ぶ。これから鳴る分（テストを除く）を取り消す。 */
 export async function cancelUpcoming(state: WorkAlarmState): Promise<WorkAlarmState> {
   const now = Date.now();
   const upcoming = state.rings.filter((ring) => !ring.isTest && ring.ringAt > now);
@@ -169,7 +194,7 @@ export async function cancelUpcoming(state: WorkAlarmState): Promise<WorkAlarmSt
 /** テスト用：10秒後に1回だけ鳴らす。 */
 export async function scheduleTestRing(state: WorkAlarmState, afterSec = 10): Promise<WorkAlarmState> {
   const { exact } = await ensureNotificationReady();
-  const ring = await scheduleRing(Date.now() + afterSec * 1000, state.task, exact, true);
+  const ring = await scheduleRing(Date.now() + afterSec * 1000, state.task, state.settings, exact, true);
   return { ...state, rings: [...state.rings, ring] };
 }
 
@@ -186,12 +211,6 @@ export async function stopRing(state: WorkAlarmState, ring: ScheduledRing): Prom
 /** 「始めた／できなかった」を記録する。 */
 export function recordResult(state: WorkAlarmState, result: Exclude<TrialResult, 'missed'>): WorkAlarmState {
   if (!state.stopped) return state;
-  const log = {
-    ringAt: state.stopped.ringAt,
-    stoppedAt: state.stopped.stoppedAt,
-    result,
-    shakeTarget: SHAKE_TARGET,
-    isTest: state.stopped.isTest,
-  };
+  const log = makeLog(state.settings, state.stopped.ringAt, state.stopped.stoppedAt, result, state.stopped.isTest);
   return { ...state, stopped: null, logs: [...state.logs, log] };
 }

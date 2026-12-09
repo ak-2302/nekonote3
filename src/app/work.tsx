@@ -12,7 +12,19 @@ import {
 } from 'react-native';
 
 import { AlarmMission } from '@/components/work-alarm/alarm-mission';
-import { MAX_UPCOMING_RINGS, SHAKE_TARGET } from '@/constants/work-alarm';
+import { ShakePractice } from '@/components/work-alarm/shake-practice';
+import { SoundPicker } from '@/components/work-alarm/sound-picker';
+import { TrialStats } from '@/components/work-alarm/trial-stats';
+import {
+  MAX_SHAKE_TARGET,
+  MAX_THRESHOLD_G,
+  MAX_UPCOMING_RINGS,
+  MIN_SHAKE_TARGET,
+  MIN_THRESHOLD_G,
+  STRENGTH_PRESETS,
+} from '@/constants/work-alarm';
+import { soundLabel, type SoundId } from '@/lib/alarm-sounds';
+import { deleteCustomSound } from '@/lib/custom-sound';
 import {
   cancelUpcoming,
   ensureNotificationReady,
@@ -24,7 +36,14 @@ import {
   stopRing,
 } from '@/lib/work-alarm';
 import { formatHHMM, validateWindow } from '@/lib/work-alarm-schedule';
-import { loadState, saveState, type TrialLog, type WorkAlarmState } from '@/lib/work-alarm-storage';
+import {
+  loadState,
+  saveState,
+  type CustomSound,
+  type MissionSettings,
+  type TrialLog,
+  type WorkAlarmState,
+} from '@/lib/work-alarm-storage';
 
 const RESULT_LABEL: Record<TrialLog['result'], string> = {
   started: '始めた',
@@ -37,12 +56,57 @@ function formatDateTime(ms: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${formatHHMM(d)}`;
 }
 
+type Draft = {
+  title: string;
+  firstStep: string;
+  start: string;
+  end: string;
+  interval: string;
+  shakeTarget: string;
+  thresholdG: string;
+  soundId: SoundId;
+  customSound: CustomSound | null;
+};
+
+function toDraft(state: WorkAlarmState): Draft {
+  return {
+    title: state.task.title,
+    firstStep: state.task.firstStep,
+    start: state.window.start,
+    end: state.window.end,
+    interval: String(state.window.intervalMin),
+    shakeTarget: String(state.settings.shakeTarget),
+    thresholdG: state.settings.thresholdG.toFixed(1),
+    soundId: state.settings.soundId,
+    customSound: state.settings.customSound,
+  };
+}
+
+/** 入力中の値から止め方の設定を作る。範囲外ならエラーを投げる。 */
+function readSettings(draft: Draft): MissionSettings {
+  const shakeTarget = Number(draft.shakeTarget);
+  if (!Number.isInteger(shakeTarget) || shakeTarget < MIN_SHAKE_TARGET || shakeTarget > MAX_SHAKE_TARGET) {
+    throw new Error(`振る回数は${MIN_SHAKE_TARGET}〜${MAX_SHAKE_TARGET}の整数にしてください。`);
+  }
+  const thresholdG = Number(draft.thresholdG);
+  if (!Number.isFinite(thresholdG) || thresholdG < MIN_THRESHOLD_G || thresholdG > MAX_THRESHOLD_G) {
+    throw new Error(`振りの強さは${MIN_THRESHOLD_G}〜${MAX_THRESHOLD_G}gにしてください。`);
+  }
+  return {
+    shakeTarget,
+    thresholdG: Math.round(thresholdG * 10) / 10,
+    soundId: draft.soundId === 'custom' && !draft.customSound ? 'beep' : draft.soundId,
+    customSound: draft.customSound,
+  };
+}
+
 /** 作業アラーム（案1）の画面。設定 → 鳴っている（振る）→ タスク表示と記録、を1つの画面で切り替える。 */
 export default function WorkScreen() {
   const [state, setState] = useState<WorkAlarmState | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
-  const [draft, setDraft] = useState({ title: '', firstStep: '', start: '', end: '', interval: '' });
+  const [practicing, setPracticing] = useState(false);
+  const [draft, setDraft] = useState<Draft | null>(null);
 
   const update = useCallback(async (next: WorkAlarmState) => {
     await saveState(next);
@@ -57,18 +121,13 @@ export default function WorkScreen() {
         await saveState(loaded);
         if (!alive) return;
         setState(loaded);
-        setDraft({
-          title: loaded.task.title,
-          firstStep: loaded.task.firstStep,
-          start: loaded.window.start,
-          end: loaded.window.end,
-          interval: String(loaded.window.intervalMin),
-        });
+        setDraft(toDraft(loaded));
       })();
       const timer = setInterval(() => setNow(Date.now()), 1000);
       return () => {
         alive = false;
         clearInterval(timer);
+        setPracticing(false);
       };
     }, []),
   );
@@ -90,7 +149,7 @@ export default function WorkScreen() {
     void stopRing(state, dueRing).then(update);
   }, [state, dueRing, update]);
 
-  if (!state) {
+  if (!state || !draft) {
     return (
       <View style={styles.center}>
         <ActivityIndicator />
@@ -100,7 +159,7 @@ export default function WorkScreen() {
 
   // 1. 鳴っている：振って止める
   if (dueRing) {
-    return <AlarmMission key={dueRing.ringAt} task={state.task} onComplete={onMissionComplete} />;
+    return <AlarmMission key={dueRing.ringAt} task={state.task} settings={state.settings} onComplete={onMissionComplete} />;
   }
 
   // 2. 止めた直後：タスクと最初の一歩を表示し、結果を記録する
@@ -137,61 +196,138 @@ export default function WorkScreen() {
   }
 
   // 3. 設定
-  const readTask = () => ({ title: draft.title.trim(), firstStep: draft.firstStep.trim() });
+  const set = (patch: Partial<Draft>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+
+  /** 入力中の内容（タスク・止め方・音）を反映した状態を作る。前に選んだ音声ファイルは差し替え時に消す。 */
+  const withDraft = (base: WorkAlarmState): WorkAlarmState => {
+    const settings = readSettings(draft);
+    if (base.settings.customSound && base.settings.customSound.uri !== settings.customSound?.uri) {
+      deleteCustomSound(base.settings.customSound);
+    }
+    return { ...base, task: { title: draft.title.trim(), firstStep: draft.firstStep.trim() }, settings };
+  };
 
   const saveAndEnable = () =>
     run(async () => {
       const window = { start: draft.start.trim(), end: draft.end.trim(), intervalMin: Number(draft.interval) };
       const error = validateWindow(window);
       if (error) throw new Error(error);
+      const base = withDraft(state);
       const { exact } = await ensureNotificationReady();
-      const cleared = await cancelUpcoming(state);
-      const next = await refreshSchedule({ ...cleared, task: readTask(), window, enabled: true }, exact);
+      const cleared = await cancelUpcoming(base);
+      const next = await refreshSchedule({ ...cleared, window, enabled: true }, exact);
       await update(next);
       const first = findNextRing(next);
       Alert.alert('設定しました', first ? `次は ${formatDateTime(first.ringAt)} に鳴ります。` : '時間帯の中で鳴らす時刻がありません。');
     });
 
+  /** 止め方・音だけを保存する。時間帯が有効なら、通知の文面を合わせるため予約し直す。 */
+  const saveSettings = () =>
+    run(async () => {
+      const base = withDraft(state);
+      const next = base.enabled ? await refreshSchedule(await cancelUpcoming(base)) : base;
+      await update(next);
+      Alert.alert('保存しました', `${next.settings.shakeTarget}回・${next.settings.thresholdG.toFixed(1)}g・${soundLabel(next.settings)}`);
+    });
+
   const disable = () =>
     run(async () => {
-      const cleared = await cancelUpcoming(state);
-      await update({ ...cleared, task: readTask(), enabled: false });
+      const cleared = await cancelUpcoming(withDraft(state));
+      await update({ ...cleared, enabled: false });
     });
 
   const test = () =>
     run(async () => {
-      const next = await scheduleTestRing({ ...state, task: readTask() });
+      const next = await scheduleTestRing(withDraft(state));
       await update(next);
       Alert.alert('テストを予約しました', '10秒後に鳴ります。アプリを閉じて待つか、このまま待ってください。');
     });
 
-  const trials = state.logs.filter((log) => !log.isTest);
-  const failures = trials.filter((log) => log.result !== 'started').length;
   const nextRing = findNextRing(state, now);
+  const draftG = Number(draft.thresholdG);
+  const practiceG = Number.isFinite(draftG) && draftG >= MIN_THRESHOLD_G ? draftG : state.settings.thresholdG;
 
   return (
     <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
       <Text style={styles.eyebrow}>WORK ALARM</Text>
       <Text style={styles.title}>作業アラーム</Text>
       <Text style={styles.description}>
-        やる気がある時間帯に鳴らします。スマホを{SHAKE_TARGET}回振るまで止まりません。
+        やる気がある時間帯に鳴らします。スマホを{state.settings.shakeTarget}回振るまで止まりません。
       </Text>
 
       <View style={styles.card}>
         <Text style={styles.label}>タスク</Text>
-        <TextInput
-          value={draft.title}
-          onChangeText={(title) => setDraft((d) => ({ ...d, title }))}
-          placeholder="例：レポートを書く"
-          style={styles.input}
-        />
+        <TextInput value={draft.title} onChangeText={(title) => set({ title })} placeholder="例：レポートを書く" style={styles.input} />
         <Text style={[styles.label, styles.spaced]}>最初の一歩</Text>
         <TextInput
           value={draft.firstStep}
-          onChangeText={(firstStep) => setDraft((d) => ({ ...d, firstStep }))}
+          onChangeText={(firstStep) => set({ firstStep })}
           placeholder="例：机でノートPCを開く"
           style={styles.input}
         />
+      </View>
+
+      <View style={styles.card}>
+        <Text style={styles.label}>止め方：振る回数（{MIN_SHAKE_TARGET}回以上）</Text>
+        <View style={styles.row}>
+          <TextInput
+            value={draft.shakeTarget}
+            onChangeText={(shakeTarget) => set({ shakeTarget })}
+            keyboardType="number-pad"
+            maxLength={3}
+            style={[styles.input, styles.timeInput]}
+          />
+          <Text style={styles.rowText}>回</Text>
+          {[10, 20, 30].map((n) => (
+            <Pressable key={n} accessibilityRole="button" onPress={() => set({ shakeTarget: String(n) })} style={styles.smallChip}>
+              <Text style={styles.smallChipText}>{n}</Text>
+            </Pressable>
+          ))}
+        </View>
+
+        <Text style={[styles.label, styles.spaced]}>止め方：振りの大きさ（1回と数える強さ）</Text>
+        <View style={styles.chips}>
+          {STRENGTH_PRESETS.map((preset) => (
+            <Pressable
+              key={preset.label}
+              accessibilityRole="button"
+              onPress={() => set({ thresholdG: preset.g.toFixed(1) })}
+              style={[styles.chip, Number(draft.thresholdG) === preset.g && styles.chipSelected]}>
+              <Text style={[styles.chipText, Number(draft.thresholdG) === preset.g && styles.chipTextSelected]}>
+                {preset.label} {preset.g.toFixed(1)}g
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <View style={styles.row}>
+          <TextInput
+            value={draft.thresholdG}
+            onChangeText={(thresholdG) => set({ thresholdG })}
+            keyboardType="decimal-pad"
+            maxLength={4}
+            style={[styles.input, styles.timeInput]}
+          />
+          <Text style={styles.rowText}>g（{MIN_THRESHOLD_G}〜{MAX_THRESHOLD_G}）</Text>
+        </View>
+        <Pressable accessibilityRole="button" onPress={() => setPracticing((p) => !p)} style={styles.inlineButton}>
+          <Text style={styles.secondaryText}>{practicing ? '試し振りを閉じる' : '試し振りで強さを確かめる'}</Text>
+        </Pressable>
+        {practicing ? <ShakePractice thresholdG={practiceG} /> : null}
+
+        <Text style={[styles.label, styles.spaced]}>アラーム音（アプリを開いているときの音）</Text>
+        <SoundPicker
+          soundId={draft.soundId}
+          customSound={draft.customSound}
+          onChange={(soundId, customSound) => set({ soundId, customSound })}
+        />
+
+        <Pressable
+          accessibilityRole="button"
+          disabled={busy}
+          onPress={() => void saveSettings()}
+          style={({ pressed }) => [styles.outlineButton, pressed && styles.pressed, busy && styles.disabled]}>
+          <Text style={styles.outlineButtonText}>止め方と音を保存</Text>
+        </Pressable>
       </View>
 
       <View style={styles.card}>
@@ -199,7 +335,7 @@ export default function WorkScreen() {
         <View style={styles.row}>
           <TextInput
             value={draft.start}
-            onChangeText={(start) => setDraft((d) => ({ ...d, start }))}
+            onChangeText={(start) => set({ start })}
             keyboardType="numbers-and-punctuation"
             maxLength={5}
             placeholder="13:00"
@@ -208,7 +344,7 @@ export default function WorkScreen() {
           <Text style={styles.rowText}>〜</Text>
           <TextInput
             value={draft.end}
-            onChangeText={(end) => setDraft((d) => ({ ...d, end }))}
+            onChangeText={(end) => set({ end })}
             keyboardType="numbers-and-punctuation"
             maxLength={5}
             placeholder="18:00"
@@ -218,7 +354,7 @@ export default function WorkScreen() {
         <View style={styles.row}>
           <TextInput
             value={draft.interval}
-            onChangeText={(interval) => setDraft((d) => ({ ...d, interval }))}
+            onChangeText={(interval) => set({ interval })}
             keyboardType="number-pad"
             maxLength={3}
             placeholder="60"
@@ -259,18 +395,18 @@ export default function WorkScreen() {
       </Text>
 
       <View style={styles.card}>
-        <Text style={styles.label}>記録（テストを除く）</Text>
-        <Text style={styles.summary}>
-          試行 {trials.length}回 ／ できなかった・止めなかった {failures}回
-        </Text>
-        <Text style={styles.note}>目標：6〜10回のうち、できなかったを1回以下</Text>
+        <Text style={styles.label}>記録（条件ごと・テストを除く）</Text>
+        <Text style={styles.note}>目標：6〜10回のうち、失敗を1回以下</Text>
+        <TrialStats logs={state.logs} />
+        <Text style={[styles.label, styles.spaced]}>最近の記録</Text>
         {state.logs
           .slice(-10)
           .reverse()
           .map((log) => (
             <Text key={`${log.ringAt}-${log.result}`} style={styles.logRow}>
               {formatDateTime(log.ringAt)}　{RESULT_LABEL[log.result]}
-              {log.stoppedAt ? `（${Math.round((log.stoppedAt - log.ringAt) / 1000)}秒で停止）` : ''}
+              {log.stoppedAt ? `（${Math.round((log.stoppedAt - log.ringAt) / 1000)}秒で停止）` : ''}　{log.shakeTarget}回
+              {log.thresholdG ? `・${log.thresholdG.toFixed(1)}g` : ''}
               {log.isTest ? '［テスト］' : ''}
             </Text>
           ))}
@@ -288,13 +424,23 @@ const styles = StyleSheet.create({
   description: { marginTop: 10, color: '#65708a', fontSize: 15, lineHeight: 23 },
   card: { marginTop: 20, padding: 20, borderRadius: 22, backgroundColor: '#ffffff', shadowColor: '#15213b', shadowOpacity: 0.08, shadowRadius: 20, shadowOffset: { width: 0, height: 8 }, elevation: 3 },
   label: { color: '#49546c', fontSize: 14, fontWeight: '600' },
-  spaced: { marginTop: 16 },
+  spaced: { marginTop: 20 },
   input: { marginTop: 8, paddingVertical: 10, paddingHorizontal: 12, borderRadius: 10, backgroundColor: '#f0f2f8', color: '#15213b', fontSize: 16 },
   row: { flexDirection: 'row', alignItems: 'center', marginBottom: 8 },
-  timeInput: { minWidth: 90, textAlign: 'center', fontVariant: ['tabular-nums'] },
+  timeInput: { minWidth: 80, textAlign: 'center', fontVariant: ['tabular-nums'] },
   rowText: { marginTop: 8, marginHorizontal: 10, color: '#49546c', fontSize: 15 },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
+  chip: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 999, backgroundColor: '#f0f2f8' },
+  chipSelected: { backgroundColor: '#526bd3' },
+  chipText: { color: '#49546c', fontSize: 14, fontWeight: '600' },
+  chipTextSelected: { color: '#ffffff' },
+  smallChip: { marginTop: 8, marginRight: 6, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 999, backgroundColor: '#f0f2f8' },
+  smallChipText: { color: '#526bd3', fontSize: 14, fontWeight: '700' },
+  inlineButton: { paddingVertical: 8 },
   primaryButton: { minHeight: 54, marginTop: 12, alignItems: 'center', justifyContent: 'center', borderRadius: 14, backgroundColor: '#526bd3' },
   primaryButtonText: { color: '#ffffff', fontSize: 16, fontWeight: '700' },
+  outlineButton: { minHeight: 48, marginTop: 20, alignItems: 'center', justifyContent: 'center', borderRadius: 14, borderWidth: 1.5, borderColor: '#526bd3' },
+  outlineButtonText: { color: '#526bd3', fontSize: 15, fontWeight: '700' },
   pressed: { opacity: 0.82 },
   disabled: { opacity: 0.65 },
   secondaryButton: { alignItems: 'center', paddingTop: 16 },
@@ -307,6 +453,5 @@ const styles = StyleSheet.create({
   note: { marginTop: 8, color: '#8791a4', fontSize: 12, lineHeight: 18 },
   firstStep: { marginTop: 8, color: '#15213b', fontSize: 22, fontWeight: '700', lineHeight: 30 },
   question: { marginTop: 32, color: '#15213b', fontSize: 18, fontWeight: '700' },
-  summary: { marginTop: 8, color: '#15213b', fontSize: 16, fontWeight: '700' },
   logRow: { marginTop: 6, color: '#49546c', fontSize: 13 },
 });
