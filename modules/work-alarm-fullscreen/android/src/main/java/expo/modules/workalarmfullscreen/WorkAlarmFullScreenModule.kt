@@ -56,26 +56,28 @@ class WorkAlarmFullScreenModule : Module() {
     }
 
     Function("releaseLockScreen") {
-      val activity = appContext.currentActivity ?: return@Function
-      activity.runOnUiThread {
-        activity.intent?.removeExtra(AlarmScheduler.EXTRA_FROM_ALARM)
-        setLockScreenFlags(activity, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-          val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-          if (keyguard.isKeyguardLocked) keyguard.requestDismissKeyguard(activity, null)
+      // Expo の Function では、途中で return@Function すると戻り値の型が合わずコンパイルできないため、
+      // アクティビティが無いときは何もしない形にする
+      appContext.currentActivity?.let { activity ->
+        activity.runOnUiThread {
+          activity.intent?.removeExtra(AlarmScheduler.EXTRA_FROM_ALARM)
+          setLockScreenFlags(activity, false)
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val keyguard = activity.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+            if (keyguard.isKeyguardLocked) keyguard.requestDismissKeyguard(activity, null)
+          }
         }
       }
+      Unit
     }
 
     // 全画面インテントでアプリが開いたときに、ロック画面の上に表示して画面を点ける
     OnActivityEntersForeground {
-      val activity = appContext.currentActivity ?: return@OnActivityEntersForeground
-      applyIfFromAlarm(activity, activity.intent)
+      appContext.currentActivity?.let { activity -> applyIfFromAlarm(activity, activity.intent) }
     }
 
     OnNewIntent { intent ->
-      val activity = appContext.currentActivity ?: return@OnNewIntent
-      applyIfFromAlarm(activity, intent)
+      appContext.currentActivity?.let { activity -> applyIfFromAlarm(activity, intent) }
     }
   }
 
