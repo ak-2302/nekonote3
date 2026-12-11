@@ -1,0 +1,7 @@
+{
+  "name": "work-alarm-fullscreen",
+  "version": "0.1.0",
+  "description": "Androidで作業アラームを全画面表示するローカルモジュール",
+  "main": "index.ts",
+  "private": true
+}

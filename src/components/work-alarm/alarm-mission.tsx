@@ -1,9 +1,10 @@
 import { setAudioModeAsync, useAudioPlayer, type AudioPlayer } from 'expo-audio';
 import { useEffect } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { AppState, Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { useShakeCount } from '@/hooks/use-shake-count';
 import { resolveSound } from '@/lib/alarm-sounds';
+import { stopFullScreenRinging } from '@/lib/work-alarm';
 import type { MissionSettings, WorkTask } from '@/lib/work-alarm-storage';
 
 /** ループ再生を始める（React Compilerの都合で、プレイヤーの設定変更はコンポーネントの外で行う）。 */
@@ -36,6 +37,16 @@ export function AlarmMission({ task, settings, onComplete }: Props) {
   const { count, available } = useShakeCount(true, settings.thresholdG);
   const shown = Math.min(count, target);
   const done = count >= target;
+
+  // Androidの全画面アラームの音（端末のアラーム音）は止め、アプリで選んだ音だけを鳴らす。
+  // 振っている途中で画面を消し、次のアラームが来た後に戻ってきたときも同じようにする
+  useEffect(() => {
+    stopFullScreenRinging();
+    const sub = AppState.addEventListener('change', (status) => {
+      if (status === 'active') stopFullScreenRinging();
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     void setAudioModeAsync({ playsInSilentMode: true, interruptionMode: 'doNotMix' });

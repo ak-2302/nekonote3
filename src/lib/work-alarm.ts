@@ -3,9 +3,17 @@
  *
  * 仕組み：1回のアラームにつき、ローカル通知を CHAIN_INTERVAL_SEC 秒おきに CHAIN_COUNT 件まとめて予約する。
  * 通知を消してもアプリを閉じても、残りの通知が鳴り続ける。アプリで振って止めると、残りを取り消す。
+ *
+ * Androidのapk（開発ビルド・プレビュービルド）では、通知の代わりに全画面アラーム
+ * （modules/work-alarm-fullscreen）で予約する。画面が消えている・ロック中なら、作業タブがロック画面の上に開く。
+ * iPhone と Expo Go では、これまでどおり expo-notifications の通知で予約する。
  */
+
+import * as Linking from 'expo-linking';
 import * as Notifications from 'expo-notifications';
 import { Platform } from 'react-native';
+
+import FullScreenAlarm from '../../modules/work-alarm-fullscreen';
 
 import {
   CHAIN_COUNT,
@@ -24,6 +32,12 @@ import type {
   WorkAlarmState,
   WorkTask,
 } from './work-alarm-storage';
+
+/** 全画面アラームで予約した通知の id の頭に付ける目印。 */
+const FULL_SCREEN_PREFIX = 'fs:';
+
+/** Androidの全画面アラームが使えるか（Androidのapkでだけ true）。 */
+export const isFullScreenAlarmSupported = FullScreenAlarm != null;
 
 /** 通知の data に入れる目印。タップされた通知が作業アラームかどうかの判定に使う。 */
 export const WORK_ALARM_DATA_KEY = 'workAlarm';
@@ -79,6 +93,23 @@ async function scheduleRing(
 ): Promise<ScheduledRing> {
   const what = task.title ? `「${task.title}」の時間です。` : '作業の時間です。';
   const notificationIds: string[] = [];
+
+  if (FullScreenAlarm) {
+    const deepLink = Linking.createURL('work');
+    for (let i = 0; i < CHAIN_COUNT; i++) {
+      const id = `${FULL_SCREEN_PREFIX}${ringAt}:${i}`;
+      FullScreenAlarm.schedule(
+        id,
+        ringAt + i * CHAIN_INTERVAL_SEC * 1000,
+        i === 0 ? '作業アラーム' : '作業アラーム（止めるまで鳴ります）',
+        `${what}スマホを${settings.shakeTarget}回振ると止まります。`,
+        deepLink,
+      );
+      notificationIds.push(id);
+    }
+    return { ringAt, notificationIds, isTest };
+  }
+
   for (let i = 0; i < CHAIN_COUNT; i++) {
     const id = await Notifications.scheduleNotificationAsync({
       content: {
@@ -104,6 +135,10 @@ async function scheduleRing(
 async function cancelRing(ring: ScheduledRing): Promise<void> {
   for (const id of ring.notificationIds) {
     try {
+      if (id.startsWith(FULL_SCREEN_PREFIX)) {
+        FullScreenAlarm?.cancel(id);
+        continue;
+      }
       await Notifications.cancelScheduledNotificationAsync(id);
       await Notifications.dismissNotificationAsync(id);
     } catch {
@@ -133,6 +168,25 @@ function makeLog(
 
 function isMissed(ring: ScheduledRing, now: number): boolean {
   return now - ring.ringAt >= MISSED_AFTER_MIN * 60_000;
+}
+
+/** 鳴り続けている全画面アラームの通知を消す（アプリ側で音を鳴らすときに、音が二重にならないように）。 */
+export function stopFullScreenRinging(): void {
+  try {
+    FullScreenAlarm?.stopRinging();
+  } catch {
+    // 通知が無ければ何もしない
+  }
+}
+
+/** 全画面表示の許可の状態。null：このビルドでは全画面アラームを使わない（iPhone・Expo Go）。 */
+export function getFullScreenPermission(): { fullScreen: boolean; exact: boolean } | null {
+  if (!FullScreenAlarm) return null;
+  return { fullScreen: FullScreenAlarm.canUseFullScreenIntent(), exact: FullScreenAlarm.canScheduleExactAlarms() };
+}
+
+export function openFullScreenSettings(): void {
+  FullScreenAlarm?.openFullScreenIntentSettings();
 }
 
 /** 鳴り始めていて、まだ止めていないアラーム（いちばん古いもの）。 */
@@ -201,6 +255,9 @@ export async function scheduleTestRing(state: WorkAlarmState, afterSec = 10): Pr
 /** 振って止めたとき：残りの通知を取り消し、「始めた／できなかった」の入力待ちにする。 */
 export async function stopRing(state: WorkAlarmState, ring: ScheduledRing): Promise<WorkAlarmState> {
   await cancelRing(ring);
+  stopFullScreenRinging();
+  // ロック画面の上に出していた場合は、それをやめてロック解除を求める（解除後にタスクが見える）
+  FullScreenAlarm?.releaseLockScreen();
   return {
     ...state,
     rings: state.rings.filter((r) => r.ringAt !== ring.ringAt),

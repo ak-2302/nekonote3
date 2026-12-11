@@ -1,0 +1,25 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- 鳴ったときにロック画面の上へ全画面で表示する（Android 14以降は、アラームアプリと通話アプリに許可される） -->
+  <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+  <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+  <uses-permission android:name="android.permission.VIBRATE" />
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <application>
+    <!-- 予約した時刻に呼ばれる（アプリの中からだけ呼ぶので exported="false"） -->
+    <receiver
+      android:name="expo.modules.workalarmfullscreen.WorkAlarmReceiver"
+      android:exported="false" />
+
+    <!-- 再起動・アプリの更新のあとに、予約をやり直す -->
+    <receiver
+      android:name="expo.modules.workalarmfullscreen.WorkAlarmBootReceiver"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED" />
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+      </intent-filter>
+    </receiver>
+  </application>
+</manifest>

@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 
 import { AlarmMission } from '@/components/work-alarm/alarm-mission';
+import { FullScreenStatus } from '@/components/work-alarm/full-screen-status';
 import { ShakePractice } from '@/components/work-alarm/shake-practice';
 import { SoundPicker } from '@/components/work-alarm/sound-picker';
 import { TrialStats } from '@/components/work-alarm/trial-stats';
@@ -254,6 +255,7 @@ export default function WorkScreen() {
       <Text style={styles.description}>
         やる気がある時間帯に鳴らします。スマホを{state.settings.shakeTarget}回振るまで止まりません。
       </Text>
+      <FullScreenStatus />
 
       <View style={styles.card}>
         <Text style={styles.label}>タスク</Text>
