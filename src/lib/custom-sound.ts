@@ -4,12 +4,19 @@
  */
 import * as DocumentPicker from 'expo-document-picker';
 import { File, Paths } from 'expo-file-system';
+import { Platform } from 'react-native';
 
 import type { CustomSound } from './work-alarm-storage';
 
 /** 選ばれなかった（キャンセルした）ときは null を返す。 */
 export async function pickCustomSound(): Promise<CustomSound | null> {
-  const result = await DocumentPicker.getDocumentAsync({ type: 'audio/*', copyToCacheDirectory: true });
+  const result = await DocumentPicker.getDocumentAsync({
+    type: 'audio/*',
+    // Androidでは一時フォルダにコピーさせない。Expo Goでは、その一時フォルダ（Expo Go全体のもの）が
+    // このプロジェクトから読めない場所になり、コピーが「READ権限がない」と拒否されるため。
+    // コピーしない場合は content:// のURIが返り、そこから直接読める。
+    copyToCacheDirectory: Platform.OS !== 'android',
+  });
   if (result.canceled || !result.assets?.[0]) return null;
 
   const asset = result.assets[0];
